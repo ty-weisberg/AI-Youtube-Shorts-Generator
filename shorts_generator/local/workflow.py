@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 HIGHLIGHTS_FORMAT = """{
+  "facecam": [0.70, 0.02, 0.28, 0.28],  // optional default for every clip
   "clips": [
     {
       "id": "c1",
@@ -33,6 +34,9 @@ HIGHLIGHTS_FORMAT = """{
       "hook_sentence": "...",
       "virality_reason": "...",
       "flags": ["minor visible 330-340s"],
+      "facecam": [0.70, 0.02, 0.28, 0.28],  // optional, stream layout: webcam box
+                                            // as x, y, w, h fractions; "none" = no cam
+      "game_zoom": 1.0,             // optional, stream layout: >1 zooms gameplay in
       "status": "pending",          // pending | approved | skipped
       "note": ""                    // reviewer's note, e.g. "start 5s earlier"
     }
@@ -138,10 +142,20 @@ def render(
     include_pending: bool = False,
 ) -> List[Dict]:
     """Render approved clips (plus pending ones if include_pending) into work/clips/."""
-    from .clipper import crop_clip_local
+    from .clipper import crop_clip_local, detect_facecam
 
     data = load_highlights(work)
     src = source_path(work)
+    cam = None
+    if layout == "stream":
+        # highlights.json "facecam": [x, y, w, h] (fractions) wins; "none" = no cam.
+        cam = data.get("facecam")
+        if cam is None:
+            cam = detect_facecam(src)
+            print(f"[render] facecam auto-detected: {cam}" if cam else
+                  "[render] no facecam found; using the blur layout", flush=True)
+        elif cam == "none":
+            cam = None
     transcript = _read_json(work / "transcript.json")
     wanted = {"approved", "pending"} if include_pending else {"approved"}
     todo = [c for c in data["clips"] if c.get("status") in wanted]
@@ -160,6 +174,8 @@ def render(
                 src, float(c["start_time"]), float(c["end_time"]), aspect_ratio, str(out),
                 layout=layout, transcript=transcript, captions=captions,
                 title=c.get("title") if title_overlay else None,
+                cam=c.get("facecam", cam) if layout == "stream" else None,
+                game_zoom=float(c.get("game_zoom", data.get("game_zoom", 1.0))),
             )
             c["clip_path"] = str(out)
             c.pop("render_error", None)

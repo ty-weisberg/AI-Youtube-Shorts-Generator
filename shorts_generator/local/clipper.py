@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Tuple
 from ..config import LOCAL_OUTPUT_DIR
 from .captions import build_ass, caption_events, ffmpeg_filter_path
 
-LAYOUTS = ("blur", "crop")
+LAYOUTS = ("blur", "crop", "stream")
 
 
 def _ratio(aspect_ratio: str) -> float:
@@ -249,6 +249,123 @@ def _render_blur(
     return out_path
 
 
+CAM_SHARE = 0.40  # top share of the frame given to the facecam in the stream layout
+
+
+def detect_facecam(source_path: str, samples: int = 24) -> Optional[List[float]]:
+    """Guess the streamer's webcam box as [x, y, w, h] fractions of the frame.
+
+    Looks for a face that sits in the same place across frames sampled through
+    the video (a webcam overlay doesn't move; faces in the game do), then grows
+    the face box to a webcam-shaped box around it. Returns None if no steady
+    face is found, e.g. full-screen camera or no cam.
+    """
+    try:
+        import cv2  # type: ignore
+    except ImportError:
+        return None
+    cap = cv2.VideoCapture(source_path)
+    if not cap.isOpened():
+        return None
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    boxes = []
+    for i in range(samples):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int((i + 0.5) * n / samples))
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        for (x, y, w, h) in cascade.detectMultiScale(gray, 1.1, 6, minSize=(H // 20, H // 20)):
+            boxes.append((x + w / 2, y + h / 2, w, h))
+    cap.release()
+    if not boxes:
+        return None
+    # The steadiest spot: the face position seen in the most sampled frames.
+    tol = W * 0.05
+    best = max(boxes, key=lambda b: sum(abs(b[0] - o[0]) < tol and abs(b[1] - o[1]) < tol for o in boxes))
+    near = [o for o in boxes if abs(best[0] - o[0]) < tol and abs(best[1] - o[1]) < tol]
+    if len(near) < max(3, samples // 4):
+        return None
+    cx = sorted(o[0] for o in near)[len(near) // 2]
+    cy = sorted(o[1] for o in near)[len(near) // 2]
+    fw = sorted(o[2] for o in near)[len(near) // 2]
+    # A webcam overlay is roughly 3.2 face-widths wide at about 16:9.
+    w = min(W, fw * 3.2)
+    h = min(H, w * 9 / 16)
+    x = max(0, min(W - w, cx - w / 2))
+    y = max(0, min(H - h, cy - h * 0.45))
+    return [round(x / W, 4), round(y / H, 4), round(w / W, 4), round(h / H, 4)]
+
+
+def _render_stream(
+    source_path: str,
+    start: float,
+    end: float,
+    aspect_ratio: str,
+    out_path: str,
+    cam: Optional[List[float]],
+    ass_builder=None,
+    game_zoom: float = 1.0,
+) -> str:
+    """Facecam on top, gameplay below, captions on the seam. Falls back to blur without a cam."""
+    if not cam or cam == "none":
+        return _render_blur(source_path, start, end, aspect_ratio, out_path, ass_builder)
+    out_w, out_h = _output_size(aspect_ratio)
+    src_w, src_h = _probe_size(source_path)
+    cam_h = int(out_h * CAM_SHARE) // 2 * 2
+    game_h = out_h - cam_h
+
+    def fit(x, y, w, h, target):
+        """Largest box of aspect `target` centred inside (x, y, w, h), in even pixels."""
+        if w / h > target:
+            nw, nh = h * target, h
+        else:
+            nw, nh = w, w / target
+        nx, ny = x + (w - nw) / 2, y + (h - nh) / 2
+        return [int(v) // 2 * 2 for v in (nw, nh, nx, ny)]
+
+    cx, cy, cw, ch = cam[0] * src_w, cam[1] * src_h, cam[2] * src_w, cam[3] * src_h
+    c_w, c_h, c_x, c_y = fit(cx, cy, cw, ch, out_w / cam_h)
+    gw, gh = src_w / game_zoom, src_h / game_zoom
+    g_w, g_h, g_x, g_y = fit((src_w - gw) / 2, (src_h - gh) / 2, gw, gh, out_w / game_h)
+
+    ass_path = None
+    if ass_builder is not None:
+        ass_path = out_path + ".ass"
+        text_px = int(round(64 * out_h / 1920))
+        cap_mv = game_h - int(text_px * 0.6)  # caption sits across the seam
+        title_mv = int(30 * out_h / 1920)
+        with open(ass_path, "w", encoding="utf-8") as f:
+            f.write(ass_builder(out_w, out_h, cap_mv, title_mv))
+
+    graph = (
+        f"[0:v]split=2[c][g];"
+        f"[c]crop={c_w}:{c_h}:{c_x}:{c_y},scale={out_w}:{cam_h},setsar=1[top];"
+        f"[g]crop={g_w}:{g_h}:{g_x}:{g_y},scale={out_w}:{game_h},setsar=1[bot];"
+        f"[top][bot]vstack=inputs=2"
+    )
+    if ass_path:
+        graph += f",ass='{ffmpeg_filter_path(ass_path)}'"
+    graph += "[v]"
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", f"{start:.3f}", "-i", source_path, "-t", f"{end - start:.3f}",
+        "-filter_complex", graph,
+        "-map", "[v]", "-map", "0:a:0?",
+        *_H264_ARGS, "-c:a", "aac", "-b:a", "160k",
+        out_path,
+    ]
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        if ass_path and os.path.exists(ass_path):
+            os.remove(ass_path)
+    return out_path
+
+
 def _make_ass_builder(
     transcript: Optional[Dict],
     start: float,
@@ -281,6 +398,8 @@ def crop_clip_local(
     transcript: Optional[Dict] = None,
     captions: bool = True,
     title: Optional[str] = None,
+    cam: Optional[List[float]] = None,
+    game_zoom: float = 1.0,
 ) -> str:
     """Cut + reframe one highlight, returning the local mp4 path."""
     if layout not in LAYOUTS:
@@ -288,6 +407,10 @@ def crop_clip_local(
     ass_builder = _make_ass_builder(transcript, start_time, end_time, title, captions)
     if layout == "blur":
         return _render_blur(source_path, start_time, end_time, aspect_ratio, out_path, ass_builder)
+    if layout == "stream":
+        return _render_stream(
+            source_path, start_time, end_time, aspect_ratio, out_path, cam, ass_builder, game_zoom,
+        )
 
     cut_path = out_path + ".cut.mp4"
     try:

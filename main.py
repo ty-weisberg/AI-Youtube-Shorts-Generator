@@ -3,6 +3,10 @@
 One-shot (an LLM picks the clips):
     python main.py "/path/to/video.mp4" --num-clips 3
 
+Streams (find the viral moments first, download only those):
+    python main.py scout <VOD URL or clips page> --chat   # -> work/<id>/w01..wNN/
+    # write work/<id>/wNN/highlights.json, then review/render each wNN with --layout stream
+
 Step by step (a person or Claude picks the clips):
     python main.py prepare "/path/to/video.mp4"     # transcript + frames -> work/<video>/
     # write work/<video>/highlights.json
@@ -23,7 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 from shorts_generator import generate_shorts
 
 
-STEP_COMMANDS = ("prepare", "review", "render")
+STEP_COMMANDS = ("scout", "prepare", "review", "render")
 
 
 def steps_main(argv) -> int:
@@ -31,6 +35,16 @@ def steps_main(argv) -> int:
 
     parser = argparse.ArgumentParser(prog="main.py", description="Step-by-step shorts workflow")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("scout", help="Find the viral moments in a long stream VOD and prepare only those windows")
+    s.add_argument("source", help="VOD URL (YouTube/Twitch) or a clips page, e.g. https://www.twitch.tv/xqc/clips?range=7d")
+    s.add_argument("--work", default=None, help="Work dir (default: work/<video id>)")
+    s.add_argument("--top", type=int, default=8, help="How many windows (or clips) to prepare (default: 8)")
+    s.add_argument("--before", type=float, default=75.0, help="Seconds kept before each peak (default: 75)")
+    s.add_argument("--after", type=float, default=45.0, help="Seconds kept after each peak (default: 45)")
+    s.add_argument("--chat", action="store_true", help="Also use the chat replay (slow on very long streams)")
+    s.add_argument("--no-download", action="store_true", help="Only rank the moments; don't download or transcribe")
+    s.add_argument("--language", default="en", help="Whisper language code (default: en)")
 
     p = sub.add_parser("prepare", help="Transcribe a video and extract preview frames into a work dir")
     p.add_argument("source", help="Local video path, file:// URL, or YouTube URL")
@@ -46,14 +60,22 @@ def steps_main(argv) -> int:
     d = sub.add_parser("render", help="Render approved clips from highlights.json")
     d.add_argument("work", help="Work dir created by prepare")
     d.add_argument("--aspect-ratio", default="9:16")
-    d.add_argument("--layout", choices=["blur", "crop"], default="blur")
+    d.add_argument("--layout", choices=["blur", "crop", "stream"], default="blur",
+                   help="stream = facecam on top, gameplay below (for clipping streamers)")
     d.add_argument("--no-captions", action="store_true")
     d.add_argument("--no-title", action="store_true")
     d.add_argument("--include-pending", action="store_true", help="Also render clips not yet reviewed")
 
     args = parser.parse_args(argv)
     try:
-        if args.cmd == "prepare":
+        if args.cmd == "scout":
+            from shorts_generator.local.stream import scout
+            scout(
+                args.source, Path(args.work) if args.work else None, top=args.top,
+                before=args.before, after=args.after, use_chat=args.chat,
+                download=not args.no_download, language=args.language,
+            )
+        elif args.cmd == "prepare":
             from shorts_generator.local.workflow import prepare
             prepare(args.source, Path(args.work) if args.work else None, args.language, args.frame_interval)
         elif args.cmd == "review":
